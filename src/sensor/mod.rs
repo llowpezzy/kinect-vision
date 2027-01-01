@@ -1,4 +1,6 @@
 pub mod kinect;
+#[cfg(target_os = "windows")]
+pub mod kinect_v2_win;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

@@ -296,6 +296,11 @@ pub fn spawn_capture_thread(
             let mut status = SensorStatus::Searching;
             let _ = status_tx.try_send(status.clone());
 
+            #[cfg(target_os = "windows")]
+            let mut v2_session: Option<super::kinect_v2_win::KinectV2Session> = None;
+            #[cfg(target_os = "windows")]
+            let mut last_live_frame = Instant::now() - Duration::from_secs(10);
+
             while !stop_flag.load(Ordering::Relaxed) {
                 if config.force_mock {
                     if status != SensorStatus::Connected {
@@ -308,42 +313,105 @@ pub fn spawn_capture_thread(
                     continue;
                 }
 
-                // Poll hardware every `retry_interval` (default 2 seconds) when not connected.
-                if last_probe.elapsed() >= config.retry_interval {
-                    last_probe = Instant::now();
-                    match probe_hardware() {
-                        Ok(Some(_device_name)) => {
+                // On Windows, stream real RGB + depth frames from Kinect v2 (Kinect20.dll).
+                #[cfg(target_os = "windows")]
+                {
+                    if v2_session.is_none() && last_probe.elapsed() >= config.retry_interval {
+                        last_probe = Instant::now();
+                        match super::kinect_v2_win::KinectV2Session::open() {
+                            Ok(session) => {
+                                v2_session = Some(session);
+                                if status != SensorStatus::Searching {
+                                    status = SensorStatus::Searching;
+                                    let _ = status_tx.try_send(status.clone());
+                                }
+                            }
+                            Err(err) => {
+                                let next = SensorStatus::Disconnected(format!(
+                                    "{err} (using mock feed)"
+                                ));
+                                if status != next {
+                                    status = next;
+                                    let _ = status_tx.try_send(status.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(session) = v2_session.as_mut() {
+                        if session.is_available() {
                             if status != SensorStatus::Connected {
                                 status = SensorStatus::Connected;
                                 let _ = status_tx.try_send(status.clone());
                             }
-                        }
-                        Ok(None) => {
-                            // No physical SDK/device detected: fall back cleanly to mock frames
-                            // while clearly reporting the searching/fallback state.
+                            if let Some(frame) = session.try_acquire_frame() {
+                                last_live_frame = Instant::now();
+                                let _ = frame_tx.try_send(frame);
+                                thread::sleep(Duration::from_millis(8));
+                                continue;
+                            }
+                            // Wait briefly for the next 30 fps frame while keeping live mode.
+                            if last_live_frame.elapsed() < Duration::from_secs(3) {
+                                thread::sleep(Duration::from_millis(8));
+                                continue;
+                            }
+                        } else {
                             let next = SensorStatus::Disconnected(
-                                "No Kinect SDK/device found (using mock feed)".to_string(),
+                                "Kinect v2 not available — check USB 3.0 & power".to_string(),
                             );
                             if status != next {
                                 status = next;
                                 let _ = status_tx.try_send(status.clone());
                             }
-                        }
-                        Err(err) => {
-                            let next = SensorStatus::Disconnected(err);
-                            if status != next {
-                                status = next;
-                                let _ = status_tx.try_send(status.clone());
+                            // If unplugged for > 2s after opening, keep polling.
+                            if last_probe.elapsed() >= config.retry_interval {
+                                last_probe = Instant::now();
                             }
                         }
                     }
+
+                    // Fall back to mock frames only while no live Kinect v2 stream is active.
+                    let frame = mock.next_frame();
+                    let _ = frame_tx.try_send(frame);
+                    thread::sleep(frame_interval);
+                    continue;
                 }
 
-                // Emit mock frame as automatic fallback so the app remains fully runnable
-                // and testable even before a physical Kinect is attached.
-                let frame = mock.next_frame();
-                let _ = frame_tx.try_send(frame);
-                thread::sleep(frame_interval);
+                // Non-Windows platforms: poll hardware every `retry_interval` and fall back to mock.
+                #[cfg(not(target_os = "windows"))]
+                {
+                    if last_probe.elapsed() >= config.retry_interval {
+                        last_probe = Instant::now();
+                        match probe_hardware() {
+                            Ok(Some(_device_name)) => {
+                                if status != SensorStatus::Connected {
+                                    status = SensorStatus::Connected;
+                                    let _ = status_tx.try_send(status.clone());
+                                }
+                            }
+                            Ok(None) => {
+                                let next = SensorStatus::Disconnected(
+                                    "No Kinect SDK/device found (using mock feed)".to_string(),
+                                );
+                                if status != next {
+                                    status = next;
+                                    let _ = status_tx.try_send(status.clone());
+                                }
+                            }
+                            Err(err) => {
+                                let next = SensorStatus::Disconnected(err);
+                                if status != next {
+                                    status = next;
+                                    let _ = status_tx.try_send(status.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    let frame = mock.next_frame();
+                    let _ = frame_tx.try_send(frame);
+                    thread::sleep(frame_interval);
+                }
             }
         })
         .expect("failed to spawn kinect-capture thread")
