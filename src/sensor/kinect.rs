@@ -52,19 +52,21 @@ pub fn probe_hardware() -> Result<Option<String>, String> {
 
     #[cfg(not(any(feature = "kinect-v2", feature = "libfreenect")))]
     {
+        #[allow(dead_code)]
+        const KINECT_VENDOR: &str = "045e";
+        #[allow(dead_code)]
+        const KINECT_PRODUCTS: &[(&str, &str)] = &[
+            ("02ae", "Kinect v1 Camera (Xbox 360)"),
+            ("02bf", "Kinect v1 Camera (Windows)"),
+            ("02c2", "Kinect v1 Motor"),
+            ("02c4", "Kinect v2 Sensor"),
+            ("02d8", "Kinect v2 Sensor"),
+            ("02d9", "Kinect v2 Sensor"),
+        ];
+
         // Safe, dependency-free USB presence check on Linux.
         #[cfg(target_os = "linux")]
         {
-            const KINECT_VENDOR: &str = "045e";
-            const KINECT_PRODUCTS: &[(&str, &str)] = &[
-                ("02ae", "Kinect v1 Camera (Xbox 360)"),
-                ("02bf", "Kinect v1 Camera (Windows)"),
-                ("02c2", "Kinect v1 Motor"),
-                ("02c4", "Kinect v2 Sensor"),
-                ("02d8", "Kinect v2 Sensor"),
-                ("02d9", "Kinect v2 Sensor"),
-            ];
-
             if let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") {
                 for entry in entries.flatten() {
                     let path = entry.path();
@@ -78,6 +80,28 @@ pub fn probe_hardware() -> Result<Option<String>, String> {
                         .map(|s| s.trim().to_ascii_lowercase())
                         .unwrap_or_default();
                     if let Some((_, name)) = KINECT_PRODUCTS.iter().find(|(p, _)| *p == pid) {
+                        return Ok(Some((*name).to_string()));
+                    }
+                }
+            }
+        }
+
+        // Safe, dependency-free USB presence check on Windows using built-in pnputil.
+        // Uses CREATE_NO_WINDOW (0x08000000) so polling never flashes a console window.
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            if let Ok(output) = std::process::Command::new("pnputil")
+                .args(["/enum-devices", "/connected"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+                for (pid, name) in KINECT_PRODUCTS {
+                    let needle = format!("vid_{KINECT_VENDOR}&pid_{pid}");
+                    if text.contains(&needle) {
                         return Ok(Some((*name).to_string()));
                     }
                 }

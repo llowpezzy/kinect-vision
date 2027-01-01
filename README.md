@@ -16,11 +16,17 @@ Everything runs 100% locally — no cloud APIs required.
 ## Quick Start
 
 ### Prerequisites
-- [Rust](https://rustup.rs/) (stable toolchain)
-- On Linux, standard GUI/OpenGL libraries (`libxkbcommon`, `libwayland`, `libx11`, Mesa OpenGL)
 
-### Clone & Run
-```bash
+**Windows 10 / 11:**
+- [Rust](https://rustup.rs/) (`rustup-init.exe` — MSVC toolchain)
+- [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **"Desktop development with C++"** workload selected
+
+**Linux:**
+- [Rust](https://rustup.rs/) (stable toolchain)
+- Standard GUI/OpenGL libraries (`libxkbcommon`, `libwayland`, `libx11`, Mesa OpenGL)
+
+### Clone & Run (Windows PowerShell / Terminal)
+```powershell
 git clone https://github.com/llowpezzy/kinect-vision.git
 cd kinect-vision
 
@@ -28,12 +34,15 @@ cd kinect-vision
 cargo run -- --mock
 ```
 
+> **Tip (No Rust install needed):** GitHub Actions automatically builds a Windows executable on every push to `main`. Go to the **Actions** tab on GitHub, open the latest workflow run, and download the **`kinect-vision-windows-x64`** artifact (`kinect-vision.exe`). Run it from PowerShell with `.\kinect-vision.exe --mock`.
+
 ### Other Run Modes
-```bash
+```powershell
 # Auto-probe for a physical Kinect every 2s (falls back to mock if unplugged)
+# Windows uses built-in pnputil with CREATE_NO_WINDOW; Linux checks /sys/bus/usb/devices
 cargo run
 
-# Headless daemon mode (background logger for udev / Task Scheduler)
+# Headless daemon mode (background logger for Task Scheduler / udev)
 cargo run --release -- --headless
 
 # Quick headless smoke test that exits after 30 frames
