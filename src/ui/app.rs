@@ -8,7 +8,7 @@ use eframe::egui::{
     TextureHandle, TextureOptions, Vec2,
 };
 
-use crate::sensor::SensorStatus;
+use crate::sensor::{BodySkeleton, SensorStatus, TrackingState, BONE_CONNECTIONS};
 use crate::storage::db::{Database, EventRecord, FaceRecord};
 use crate::vision::{DetectionBox, DetectionKind, ModelStatus, ProcessedFrame};
 
@@ -26,6 +26,7 @@ pub struct KinectVisionApp {
     rgb_texture: Option<TextureHandle>,
     depth_texture: Option<TextureHandle>,
     show_depth_preview: bool,
+    show_skeletons: bool,
 
     // UI form state
     enroll_name: String,
@@ -73,6 +74,7 @@ impl KinectVisionApp {
             rgb_texture: None,
             depth_texture: None,
             show_depth_preview: true,
+            show_skeletons: true,
             enroll_name: String::new(),
             feedback_msg: None,
             cached_events,
@@ -226,6 +228,7 @@ impl KinectVisionApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(6.0);
                         ui.checkbox(&mut self.show_depth_preview, "Depth Map");
+                        ui.checkbox(&mut self.show_skeletons, "Skeletons");
                         ui.separator();
 
                         let inf_ms = self
@@ -514,9 +517,16 @@ impl KinectVisionApp {
                 Color32::WHITE,
             );
 
-            // Draw bounding boxes & labels.
+            // Draw multi-person 25-joint body skeletons underneath bounding box labels.
             let sx = rect.width() / frame_w;
             let sy = rect.height() / frame_h;
+            if self.show_skeletons {
+                for body in &pf.frame.bodies {
+                    paint_skeleton(&painter, rect.min, sx, sy, body);
+                }
+            }
+
+            // Draw bounding boxes & labels.
             for det in &pf.detections {
                 paint_detection(&painter, rect.min, sx, sy, det);
             }
@@ -557,10 +567,16 @@ impl KinectVisionApp {
                     .filter(|d| d.kind == DetectionKind::Face)
                     .count();
                 let obj_count = pf.detections.len().saturating_sub(face_count);
+                let body_count = pf.frame.bodies.len();
                 ui.label(
                     RichText::new(format!(
-                        "Frame #{}  ·  {}×{}  ·  Faces: {}  ·  Objects: {}",
-                        pf.frame.frame_id, pf.frame.width, pf.frame.height, face_count, obj_count
+                        "Frame #{}  ·  {}×{}  ·  Bodies: {}  ·  Faces: {}  ·  Objects: {}",
+                        pf.frame.frame_id,
+                        pf.frame.width,
+                        pf.frame.height,
+                        body_count,
+                        face_count,
+                        obj_count
                     ))
                     .monospace()
                     .size(12.0)
@@ -653,4 +669,72 @@ fn paint_detection(
     );
     painter.rect_filled(bg_rect, Rounding::same(3.0), color);
     painter.galley(text_pos, galley, Color32::from_rgb(12, 16, 24));
+}
+
+fn paint_skeleton(
+    painter: &egui::Painter,
+    origin: Pos2,
+    sx: f32,
+    sy: f32,
+    body: &BodySkeleton,
+) {
+    const PALETTE: [Color32; 6] = [
+        Color32::from_rgb(52, 211, 153),  // emerald
+        Color32::from_rgb(56, 189, 248),  // sky cyan
+        Color32::from_rgb(251, 191, 36),  // amber
+        Color32::from_rgb(192, 132, 252), // violet
+        Color32::from_rgb(251, 113, 133), // coral
+        Color32::from_rgb(163, 230, 53),  // lime
+    ];
+    let bone_color = PALETTE[body.color_index % PALETTE.len()];
+    let inferred_color = Color32::from_rgba_unmultiplied(
+        bone_color.r(),
+        bone_color.g(),
+        bone_color.b(),
+        130,
+    );
+
+    // Draw anatomical bones.
+    for &(a_id, b_id) in BONE_CONNECTIONS {
+        if let (Some(a), Some(b)) = (body.joint(a_id), body.joint(b_id)) {
+            let p1 = Pos2::new(origin.x + a.x * sx, origin.y + a.y * sy);
+            let p2 = Pos2::new(origin.x + b.x * sx, origin.y + b.y * sy);
+            let both_tracked = a.state == TrackingState::Tracked && b.state == TrackingState::Tracked;
+            let stroke = if both_tracked {
+                Stroke::new(2.4_f32, bone_color)
+            } else {
+                Stroke::new(1.6_f32, inferred_color)
+            };
+            painter.line_segment([p1, p2], stroke);
+        }
+    }
+
+    // Draw tracked joints.
+    for j in &body.joints {
+        if j.state == TrackingState::NotTracked {
+            continue;
+        }
+        let pos = Pos2::new(origin.x + j.x * sx, origin.y + j.y * sy);
+        let radius = if j.joint_type == 3 { 4.5_f32 } else { 3.2_f32 };
+        let fill = if j.state == TrackingState::Tracked {
+            bone_color
+        } else {
+            inferred_color
+        };
+        painter.circle_filled(pos, radius, fill);
+    }
+
+    // Draw subtle person ID / distance tag near SpineShoulder (20) or SpineMid (1).
+    if let Some(anchor) = body.joint(20).or_else(|| body.joint(1)).or_else(|| body.joint(0)) {
+        let depth_txt = body
+            .depth_m()
+            .map(|d| format!("{:.2}m", d))
+            .unwrap_or_default();
+        let tag = format!("Body #{} · {}", body.color_index + 1, depth_txt);
+        let tag_pos = Pos2::new(origin.x + anchor.x * sx + 10.0, origin.y + anchor.y * sy - 8.0);
+        let galley = painter.layout_no_wrap(tag, FontId::proportional(10.5), bone_color);
+        let bg = Rect::from_min_size(tag_pos - Vec2::new(3.0, 1.5), galley.size() + Vec2::new(6.0, 3.0));
+        painter.rect_filled(bg, Rounding::same(3.0), Color32::from_rgba_unmultiplied(12, 16, 24, 195));
+        painter.galley(tag_pos, galley, bone_color);
+    }
 }

@@ -138,25 +138,31 @@ impl MockFrameGenerator {
         let mut rgb = vec![0u8; pixel_count * 3];
         let mut depth_mm = vec![2400u16; pixel_count];
 
-        // Animate a person gently swaying across the center of the frame.
-        let face_cx = w as f32 * 0.48 + (t * 0.7).sin() * 48.0;
-        let face_cy = h as f32 * 0.36 + (t * 1.1).cos() * 14.0;
-        let face_rx = w as f32 * 0.088;
-        let face_ry = h as f32 * 0.145;
+        // Animate two distinct people gently swaying/waving in the scene.
+        let p1_cx = w as f32 * 0.34 + (t * 0.7).sin() * 26.0;
+        let p1_cy = h as f32 * 0.34 + (t * 1.1).cos() * 10.0;
+        let p1_rx = w as f32 * 0.068;
+        let p1_ry = h as f32 * 0.125;
 
-        // Periodically simulate a flat-photo spoof attack (for ~45 frames every 220 frames)
-        // so the user can observe 3D liveness switching between LIVE and SPOOF ALERT.
-        let is_spoof_cycle = (self.frame_id % 220) >= 175;
+        let p2_cx = w as f32 * 0.64 + (t * 0.55 + 1.4).sin() * 22.0;
+        let p2_cy = h as f32 * 0.38 + (t * 0.9 + 0.8).cos() * 8.0;
+        let p2_rx = w as f32 * 0.056;
+        let p2_ry = h as f32 * 0.105;
 
-        // Secondary object (e.g. cup / tablet on a desk) moving smoothly on the right.
-        let obj_cx = w as f32 * 0.77 + (t * 0.5).cos() * 20.0;
-        let obj_cy = h as f32 * 0.68;
-        let obj_hw = w as f32 * 0.075;
-        let obj_hh = h as f32 * 0.105;
+        // Periodically simulate a flat-photo spoof attack on Person #1 (every 220 frames)
+        // so you can observe multi-person tracking + 3D liveness alerts simultaneously.
+        let p1_spoof = (self.frame_id % 220) >= 175;
 
-        let torso_cx = face_cx;
-        let torso_top = face_cy + face_ry * 0.85;
-        let torso_hw = face_rx * 2.25;
+        // Secondary object (e.g. cup / package on a desk) moving smoothly on the right.
+        let obj_cx = w as f32 * 0.86 + (t * 0.5).cos() * 12.0;
+        let obj_cy = h as f32 * 0.72;
+        let obj_hw = w as f32 * 0.055;
+        let obj_hh = h as f32 * 0.095;
+
+        let p1_torso_top = p1_cy + p1_ry * 0.82;
+        let p1_torso_hw = p1_rx * 2.15;
+        let p2_torso_top = p2_cy + p2_ry * 0.82;
+        let p2_torso_hw = p2_rx * 2.15;
 
         for y in 0..h {
             let yf = y as f32;
@@ -170,7 +176,7 @@ impl MockFrameGenerator {
                 let mut r = (22.0 + row_grad * 18.0) as u8;
                 let mut g = (27.0 + row_grad * 22.0) as u8;
                 let mut b = (38.0 + row_grad * 28.0) as u8;
-                let mut d = 2350u16 + ((yf * 0.6) as u16);
+                let mut d = 2650u16 + ((yf * 0.5) as u16);
 
                 if (x % 64 == 0) || (y % 64 == 0) {
                     r = r.saturating_add(10);
@@ -178,83 +184,110 @@ impl MockFrameGenerator {
                     b = b.saturating_add(16);
                 }
 
-                // Torso silhouette.
-                let dx_t = (xf - torso_cx).abs();
-                if yf >= torso_top && dx_t <= torso_hw * (1.0 + (yf - torso_top) * 0.0012) {
-                    r = 46;
-                    g = 72;
-                    b = 112;
-                    d = 1180;
+                // Person #2 torso (farther back).
+                if yf >= p2_torso_top
+                    && (xf - p2_cx).abs() <= p2_torso_hw * (1.0 + (yf - p2_torso_top) * 0.001)
+                {
+                    r = 56;
+                    g = 86;
+                    b = 98;
+                    d = 1620;
                 }
 
-                // Secondary desk object (rounded box silhouette).
+                // Person #1 torso (closer).
+                if yf >= p1_torso_top
+                    && (xf - p1_cx).abs() <= p1_torso_hw * (1.0 + (yf - p1_torso_top) * 0.001)
+                {
+                    r = 46;
+                    g = 72;
+                    b = 116;
+                    d = 1160;
+                }
+
+                // Secondary desk object.
                 if (xf - obj_cx).abs() <= obj_hw && (yf - obj_cy).abs() <= obj_hh {
                     r = 212;
                     g = 148;
                     b = 64;
-                    d = 1380;
-                    // Highlight band to give it visual definition.
-                    if (yf - obj_cy).abs() < 8.0 {
+                    d = 1420;
+                    if (yf - obj_cy).abs() < 7.0 {
                         r = 238;
                         g = 186;
                         b = 104;
                     }
                 }
 
-                // Head / face ellipsoid.
-                let nx = (xf - face_cx) / face_rx;
-                let ny = (yf - face_cy) / face_ry;
-                let r2 = nx * nx + ny * ny;
-                if r2 <= 1.0 {
-                    // Warm skin tone with subtle directional shading.
-                    let shade = (1.0 - r2 * 0.35).clamp(0.5, 1.0);
+                // Render Person #2 head/face (always real 3D geometry).
+                let nx2 = (xf - p2_cx) / p2_rx;
+                let ny2 = (yf - p2_cy) / p2_ry;
+                let r2_2 = nx2 * nx2 + ny2 * ny2;
+                if r2_2 <= 1.0 {
+                    let shade = (1.0 - r2_2 * 0.35).clamp(0.5, 1.0);
+                    r = (196.0 * shade) as u8;
+                    g = (154.0 * shade) as u8;
+                    b = (126.0 * shade) as u8;
+                    let eye_y = -0.18;
+                    let le = (nx2 + 0.34).powi(2) + (ny2 - eye_y).powi(2) * 1.8;
+                    let re = (nx2 - 0.34).powi(2) + (ny2 - eye_y).powi(2) * 1.8;
+                    if le < 0.024 || re < 0.024 {
+                        r = 36;
+                        g = 40;
+                        b = 52;
+                    }
+                    let dome = (1.0 - r2_2).sqrt() * 44.0;
+                    let nose = if nx2.abs() < 0.16 && ny2 > -0.15 && ny2 < 0.26 {
+                        13.0 * (1.0 - (nx2 / 0.16).abs())
+                    } else {
+                        0.0
+                    };
+                    d = (1580.0 - dome - nose).round().max(400.0) as u16;
+                }
+
+                // Render Person #1 head/face (closer, with periodic spoof simulation).
+                let nx1 = (xf - p1_cx) / p1_rx;
+                let ny1 = (yf - p1_cy) / p1_ry;
+                let r2_1 = nx1 * nx1 + ny1 * ny1;
+                if r2_1 <= 1.0 {
+                    let shade = (1.0 - r2_1 * 0.35).clamp(0.5, 1.0);
                     r = (218.0 * shade) as u8;
                     g = (172.0 * shade) as u8;
                     b = (142.0 * shade) as u8;
-
-                    // Eyes.
                     let eye_y = -0.18;
-                    let left_eye = (nx + 0.34).powi(2) + (ny - eye_y).powi(2) * 1.8;
-                    let right_eye = (nx - 0.34).powi(2) + (ny - eye_y).powi(2) * 1.8;
-                    if left_eye < 0.022 || right_eye < 0.022 {
+                    let le = (nx1 + 0.34).powi(2) + (ny1 - eye_y).powi(2) * 1.8;
+                    let re = (nx1 - 0.34).powi(2) + (ny1 - eye_y).powi(2) * 1.8;
+                    if le < 0.022 || re < 0.022 {
                         r = 38;
                         g = 42;
                         b = 54;
                     }
-
-                    // Nose bridge & mouth cue.
-                    if nx.abs() < 0.08 && ny > -0.12 && ny < 0.28 {
+                    if nx1.abs() < 0.08 && ny1 > -0.12 && ny1 < 0.28 {
                         r = r.saturating_sub(18);
                         g = g.saturating_sub(20);
                         b = b.saturating_sub(20);
                     }
-                    if nx.abs() < 0.28 && (ny - 0.45).abs() < 0.045 {
+                    if nx1.abs() < 0.28 && (ny1 - 0.45).abs() < 0.045 {
                         r = 165;
                         g = 96;
                         b = 92;
                     }
-
-                    // True 3D depth dome vs flat photo plane spoof.
-                    if is_spoof_cycle {
-                        // Flat printed photo / tablet held at constant depth.
+                    if p1_spoof {
                         d = 1040;
                     } else {
-                        let dome = (1.0 - r2).sqrt() * 48.0;
-                        // Nose ridge protrudes an additional ~14 mm toward the sensor.
-                        let nose_bump = if nx.abs() < 0.16 && ny > -0.15 && ny < 0.26 {
-                            14.0 * (1.0 - (nx / 0.16).abs())
+                        let dome = (1.0 - r2_1).sqrt() * 48.0;
+                        let nose = if nx1.abs() < 0.16 && ny1 > -0.15 && ny1 < 0.26 {
+                            14.0 * (1.0 - (nx1 / 0.16).abs())
                         } else {
                             0.0
                         };
-                        d = (1090.0 - dome - nose_bump).round().max(400.0) as u16;
+                        d = (1090.0 - dome - nose).round().max(400.0) as u16;
                     }
                 }
 
                 // Subtle moving horizontal scan indicator in mock feed.
                 let scan_y = (self.frame_id * 3) as u32 % h;
                 if y == scan_y {
-                    g = g.saturating_add(16);
-                    b = b.saturating_add(24);
+                    g = g.saturating_add(14);
+                    b = b.saturating_add(22);
                 }
 
                 rgb[p] = r;
@@ -264,15 +297,84 @@ impl MockFrameGenerator {
             }
         }
 
+        let bodies = vec![
+            build_mock_skeleton(1001, 0, p1_cx, p1_cy, 1.0, 1.09, t),
+            build_mock_skeleton(1002, 1, p2_cx, p2_cy, 0.84, 1.58, t + 1.7),
+        ];
+
         KinectFrame {
             width: w,
             height: h,
             rgb,
             depth_mm,
+            bodies,
             timestamp: Utc::now(),
             frame_id: self.frame_id,
             is_mock: true,
         }
+    }
+}
+
+/// Builds a synthetic 25-joint Kinect v2 skeleton for mock multi-person body tracking.
+fn build_mock_skeleton(
+    tracking_id: u64,
+    color_index: usize,
+    head_x: f32,
+    head_y: f32,
+    scale: f32,
+    z_m: f32,
+    phase: f32,
+) -> super::BodySkeleton {
+    use super::{Joint2D, TrackingState};
+
+    let s = scale;
+    let wave = (phase * 1.4).sin() * 26.0 * s;
+    let sw = (phase * 0.9).cos() * 10.0 * s;
+
+    let pt = |jt: u8, dx: f32, dy: f32| Joint2D {
+        joint_type: jt,
+        x: head_x + dx * s,
+        y: head_y + dy * s,
+        z_m,
+        state: TrackingState::Tracked,
+    };
+
+    let joints = vec![
+        pt(3, 0.0, 0.0),                         // Head
+        pt(2, 0.0, 44.0),                        // Neck
+        pt(20, 0.0, 68.0),                       // SpineShoulder
+        pt(1, 0.0, 128.0),                       // SpineMid
+        pt(0, 0.0, 184.0),                       // SpineBase
+        // Left arm
+        pt(4, -52.0, 74.0),                      // ShoulderLeft
+        pt(5, -72.0, 130.0 + sw * 0.4),          // ElbowLeft
+        pt(6, -78.0, 182.0 + sw),                // WristLeft
+        pt(7, -80.0, 198.0 + sw),                // HandLeft
+        pt(21, -84.0, 214.0 + sw),               // HandTipLeft
+        pt(22, -68.0, 196.0 + sw),               // ThumbLeft
+        // Right arm (gently waving)
+        pt(8, 52.0, 74.0),                       // ShoulderRight
+        pt(9, 78.0, 108.0 - wave * 0.4),         // ElbowRight
+        pt(10, 96.0, 76.0 - wave),               // WristRight
+        pt(11, 102.0, 60.0 - wave),              // HandRight
+        pt(23, 108.0, 44.0 - wave),              // HandTipRight
+        pt(24, 90.0, 56.0 - wave),               // ThumbRight
+        // Left leg
+        pt(12, -28.0, 188.0),                    // HipLeft
+        pt(13, -32.0, 250.0),                    // KneeLeft
+        pt(14, -34.0, 304.0),                    // AnkleLeft
+        pt(15, -44.0, 316.0),                    // FootLeft
+        // Right leg
+        pt(16, 28.0, 188.0),                     // HipRight
+        pt(17, 32.0, 250.0),                     // KneeRight
+        pt(18, 34.0, 304.0),                     // AnkleRight
+        pt(19, 44.0, 316.0),                     // FootRight
+    ];
+
+    super::BodySkeleton {
+        tracking_id,
+        color_index,
+        joints,
     }
 }
 

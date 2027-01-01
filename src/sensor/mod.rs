@@ -27,7 +27,101 @@ impl SensorStatus {
     }
 }
 
-/// Synchronized RGB + 16-bit depth frame produced by a Kinect sensor or mock generator.
+/// Number of anatomical joints in a Microsoft Kinect v2 skeleton.
+pub const BODY_JOINT_COUNT: usize = 25;
+
+/// Standard Kinect v2 anatomical bone segments connecting pairs of `JointType` indices.
+pub const BONE_CONNECTIONS: &[(usize, usize)] = &[
+    // Torso & head
+    (0, 1),   // SpineBase -> SpineMid
+    (1, 20),  // SpineMid -> SpineShoulder
+    (20, 2),  // SpineShoulder -> Neck
+    (2, 3),   // Neck -> Head
+    // Left arm
+    (20, 4),  // SpineShoulder -> ShoulderLeft
+    (4, 5),   // ShoulderLeft -> ElbowLeft
+    (5, 6),   // ElbowLeft -> WristLeft
+    (6, 7),   // WristLeft -> HandLeft
+    (7, 21),  // HandLeft -> HandTipLeft
+    (6, 22),  // WristLeft -> ThumbLeft
+    // Right arm
+    (20, 8),  // SpineShoulder -> ShoulderRight
+    (8, 9),   // ShoulderRight -> ElbowRight
+    (9, 10),  // ElbowRight -> WristRight
+    (10, 11), // WristRight -> HandRight
+    (11, 23), // HandRight -> HandTipRight
+    (10, 24), // WristRight -> ThumbRight
+    // Left leg
+    (0, 12),  // SpineBase -> HipLeft
+    (12, 13), // HipLeft -> KneeLeft
+    (13, 14), // KneeLeft -> AnkleLeft
+    (14, 15), // AnkleLeft -> FootLeft
+    // Right leg
+    (0, 16),  // SpineBase -> HipRight
+    (16, 17), // HipRight -> KneeRight
+    (17, 18), // KneeRight -> AnkleRight
+    (18, 19), // AnkleRight -> FootRight
+];
+
+/// Joint tracking confidence returned by Kinect v2 body tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrackingState {
+    NotTracked,
+    Inferred,
+    Tracked,
+}
+
+/// A single tracked skeleton joint projected into frame pixel coordinates.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Joint2D {
+    pub joint_type: u8,
+    pub x: f32,
+    pub y: f32,
+    /// Distance from the Kinect sensor in meters.
+    pub z_m: f32,
+    pub state: TrackingState,
+}
+
+/// Tracked 25-joint body skeleton for a single person (up to 6 simultaneous on Kinect v2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BodySkeleton {
+    pub tracking_id: u64,
+    /// Stable slot index (0..5) for assigning distinct overlay colors per person.
+    pub color_index: usize,
+    pub joints: Vec<Joint2D>,
+}
+
+impl BodySkeleton {
+    /// Returns the joint with the given Kinect v2 `JointType` index if present and tracked.
+    pub fn joint(&self, joint_type: usize) -> Option<&Joint2D> {
+        self.joints
+            .iter()
+            .find(|j| j.joint_type as usize == joint_type && j.state != TrackingState::NotTracked)
+    }
+
+    /// Returns the approximate distance from the sensor (meters) using SpineMid or SpineBase.
+    pub fn depth_m(&self) -> Option<f32> {
+        self.joint(1)
+            .or_else(|| self.joint(0))
+            .or_else(|| self.joint(3))
+            .map(|j| j.z_m)
+    }
+
+    /// Estimates a face bounding box `(x, y, w, h)` in frame pixels around the Head joint.
+    pub fn head_box(&self, frame_w: u32, frame_h: u32) -> Option<(f32, f32, f32, f32)> {
+        let head = self.joint(3)?;
+        let z = head.z_m.max(0.45);
+        // Scale face box inversely with distance (~0.24 m tall human head projected onto frame).
+        let scale = (frame_h as f32 * 0.24) / z;
+        let bh = scale.clamp(36.0, frame_h as f32 * 0.55);
+        let bw = (bh * 0.78).clamp(30.0, frame_w as f32 * 0.45);
+        let x = (head.x - bw * 0.5).clamp(0.0, (frame_w as f32 - bw).max(0.0));
+        let y = (head.y - bh * 0.52).clamp(0.0, (frame_h as f32 - bh).max(0.0));
+        Some((x, y, bw, bh))
+    }
+}
+
+/// Synchronized RGB + 16-bit depth + multi-person body tracking frame.
 #[derive(Debug, Clone)]
 pub struct KinectFrame {
     pub width: u32,
@@ -36,6 +130,8 @@ pub struct KinectFrame {
     pub rgb: Vec<u8>,
     /// Depth values in millimeters (0 indicates invalid/no-return pixel).
     pub depth_mm: Vec<u16>,
+    /// Tracked person skeletons (up to 6 simultaneous people on Kinect v2).
+    pub bodies: Vec<BodySkeleton>,
     pub timestamp: DateTime<Utc>,
     pub frame_id: u64,
     pub is_mock: bool,
@@ -333,10 +429,40 @@ mod tests {
             height,
             rgb: vec![0u8; (width * height * 3) as usize],
             depth_mm,
+            bodies: Vec::new(),
             timestamp: Utc::now(),
             frame_id: 1,
             is_mock: true,
         }
+    }
+
+    #[test]
+    fn test_body_skeleton_head_box_and_depth() {
+        let skel = BodySkeleton {
+            tracking_id: 42,
+            color_index: 0,
+            joints: vec![
+                Joint2D {
+                    joint_type: 1, // SpineMid
+                    x: 320.0,
+                    y: 220.0,
+                    z_m: 1.5,
+                    state: TrackingState::Tracked,
+                },
+                Joint2D {
+                    joint_type: 3, // Head
+                    x: 320.0,
+                    y: 120.0,
+                    z_m: 1.4,
+                    state: TrackingState::Tracked,
+                },
+            ],
+        };
+        assert_eq!(skel.depth_m(), Some(1.5));
+        let (x, y, w, h) = skel.head_box(640, 360).unwrap();
+        assert!(w > 25.0 && h > 30.0);
+        assert!(x >= 0.0 && y >= 0.0);
+        assert!(x + w <= 640.0 && y + h <= 360.0);
     }
 
     #[test]

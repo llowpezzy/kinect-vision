@@ -124,10 +124,12 @@ fn main() -> Result<()> {
                         .iter()
                         .filter(|d| d.kind == DetectionKind::Object)
                         .count();
+                    let bodies = pf.frame.bodies.len();
                     println!(
-                        "[frame #{:05}] {:.1} ms | objects={} | faces=[{}]",
+                        "[frame #{:05}] {:.1} ms | bodies={} | objects={} | faces=[{}]",
                         pf.frame.frame_id,
                         pf.inference_ms,
+                        bodies,
                         objs,
                         faces.join(", ")
                     );

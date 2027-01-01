@@ -9,7 +9,14 @@ use std::ptr;
 
 use chrono::Utc;
 
-use super::KinectFrame;
+use super::{BodySkeleton, Joint2D, KinectFrame, TrackingState, BODY_JOINT_COUNT};
+
+const MAX_BODIES: usize = 6;
+// Kinect v2 color camera pinhole intrinsics (1920x1080) scaled to OUT_WIDTH x OUT_HEIGHT.
+const COLOR_FX: f32 = 1081.37;
+const COLOR_FY: f32 = 1081.37;
+const COLOR_CX: f32 = 959.5;
+const COLOR_CY: f32 = 539.5;
 
 type HModule = *mut c_void;
 type FarProc = *const c_void;
@@ -68,6 +75,8 @@ struct IKinectSensorVtbl {
         extern "system" fn(*mut c_void, *mut *mut ComObject<IColorFrameSourceVtbl>) -> HResult,
     get_depth_frame_source:
         extern "system" fn(*mut c_void, *mut *mut ComObject<IDepthFrameSourceVtbl>) -> HResult,
+    get_body_frame_source:
+        extern "system" fn(*mut c_void, *mut *mut ComObject<IBodyFrameSourceVtbl>) -> HResult,
     // Remaining slots omitted (never called).
 }
 
@@ -159,6 +168,87 @@ struct IDepthFrameVtbl {
     copy_frame_data_to_array: extern "system" fn(*mut c_void, u32, *mut u16) -> HResult,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CameraSpacePoint {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NativeJoint {
+    joint_type: i32,
+    position: CameraSpacePoint,
+    tracking_state: i32,
+}
+
+#[repr(C)]
+struct IBodyFrameSourceVtbl {
+    // IUnknown (0..2)
+    query_interface: extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> HResult,
+    add_ref: extern "system" fn(*mut c_void) -> u32,
+    release: extern "system" fn(*mut c_void) -> u32,
+    // IBodyFrameSource (3..8)
+    subscribe_frame_captured: extern "system" fn(*mut c_void, *mut usize) -> HResult,
+    unsubscribe_frame_captured: extern "system" fn(*mut c_void, usize) -> HResult,
+    get_frame_captured_event_data:
+        extern "system" fn(*mut c_void, usize, *mut *mut c_void) -> HResult,
+    get_is_active: extern "system" fn(*mut c_void, *mut Boolean) -> HResult,
+    get_body_count: extern "system" fn(*mut c_void, *mut i32) -> HResult,
+    open_reader:
+        extern "system" fn(*mut c_void, *mut *mut ComObject<IBodyFrameReaderVtbl>) -> HResult,
+}
+
+#[repr(C)]
+struct IBodyFrameReaderVtbl {
+    // IUnknown (0..2)
+    query_interface: extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> HResult,
+    add_ref: extern "system" fn(*mut c_void) -> u32,
+    release: extern "system" fn(*mut c_void) -> u32,
+    // IBodyFrameReader (3..6)
+    subscribe_frame_arrived: extern "system" fn(*mut c_void, *mut usize) -> HResult,
+    unsubscribe_frame_arrived: extern "system" fn(*mut c_void, usize) -> HResult,
+    get_frame_arrived_event_data:
+        extern "system" fn(*mut c_void, usize, *mut *mut c_void) -> HResult,
+    acquire_latest_frame:
+        extern "system" fn(*mut c_void, *mut *mut ComObject<IBodyFrameVtbl>) -> HResult,
+}
+
+#[repr(C)]
+struct IBodyFrameVtbl {
+    // IUnknown (0..2)
+    query_interface: extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> HResult,
+    add_ref: extern "system" fn(*mut c_void) -> u32,
+    release: extern "system" fn(*mut c_void) -> u32,
+    // IBodyFrame (3)
+    get_and_refresh_body_data:
+        extern "system" fn(*mut c_void, u32, *mut *mut ComObject<IBodyVtbl>) -> HResult,
+}
+
+#[repr(C)]
+struct IBodyVtbl {
+    // IUnknown (0..2)
+    query_interface: extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> HResult,
+    add_ref: extern "system" fn(*mut c_void) -> u32,
+    release: extern "system" fn(*mut c_void) -> u32,
+    // IBody (3..15)
+    get_joints: extern "system" fn(*mut c_void, u32, *mut NativeJoint) -> HResult,
+    _get_joint_orientations: extern "system" fn(),
+    _get_engaged: extern "system" fn(),
+    _get_expression_detection_results: extern "system" fn(),
+    _get_activity_detection_results: extern "system" fn(),
+    _get_appearance_detection_results: extern "system" fn(),
+    _get_hand_left_state: extern "system" fn(),
+    _get_hand_left_confidence: extern "system" fn(),
+    _get_hand_right_state: extern "system" fn(),
+    _get_hand_right_confidence: extern "system" fn(),
+    _get_clipped_edges: extern "system" fn(),
+    get_tracking_id: extern "system" fn(*mut c_void, *mut u64) -> HResult,
+    get_is_tracked: extern "system" fn(*mut c_void, *mut Boolean) -> HResult,
+}
+
 type GetDefaultKinectSensorFn =
     extern "system" fn(*mut *mut ComObject<IKinectSensorVtbl>) -> HResult;
 
@@ -177,10 +267,12 @@ pub struct KinectV2Session {
     sensor: *mut ComObject<IKinectSensorVtbl>,
     color_reader: *mut ComObject<IColorFrameReaderVtbl>,
     depth_reader: *mut ComObject<IDepthFrameReaderVtbl>,
+    body_reader: *mut ComObject<IBodyFrameReaderVtbl>,
     color_rgba_buf: Vec<u8>,
     depth_raw_buf: Vec<u16>,
     last_rgb: Vec<u8>,
     last_depth: Vec<u16>,
+    last_bodies: Vec<BodySkeleton>,
     has_color: bool,
     frame_id: u64,
 }
@@ -279,16 +371,35 @@ impl KinectV2Session {
             return Err(format!("IDepthFrameSource::OpenReader failed (HRESULT 0x{hr:08x})"));
         }
 
+        // Open BodyFrameReader (gracefully optional: color + depth continue if unavailable).
+        let mut body_reader: *mut ComObject<IBodyFrameReaderVtbl> = ptr::null_mut();
+        let mut body_source: *mut ComObject<IBodyFrameSourceVtbl> = ptr::null_mut();
+        let hr = unsafe {
+            ((*(*sensor).vtbl).get_body_frame_source)(sensor as *mut c_void, &mut body_source)
+        };
+        if succeeded(hr) && !body_source.is_null() {
+            let mut reader_ptr: *mut ComObject<IBodyFrameReaderVtbl> = ptr::null_mut();
+            let ohr = unsafe {
+                ((*(*body_source).vtbl).open_reader)(body_source as *mut c_void, &mut reader_ptr)
+            };
+            unsafe { release_com(body_source) };
+            if succeeded(ohr) && !reader_ptr.is_null() {
+                body_reader = reader_ptr;
+            }
+        }
+
         let out_pixels = (OUT_WIDTH * OUT_HEIGHT) as usize;
         Ok(Self {
             module,
             sensor,
             color_reader,
             depth_reader,
+            body_reader,
             color_rgba_buf: vec![0u8; COLOR_WIDTH * COLOR_HEIGHT * 4],
             depth_raw_buf: vec![0u16; DEPTH_WIDTH * DEPTH_HEIGHT],
             last_rgb: vec![0u8; out_pixels * 3],
             last_depth: vec![0u16; out_pixels],
+            last_bodies: Vec::new(),
             has_color: false,
             frame_id: 0,
         })
@@ -303,8 +414,8 @@ impl KinectV2Session {
         succeeded(hr) && available != 0
     }
 
-    /// Polls for the latest color and depth frames. Returns `Some(KinectFrame)` whenever
-    /// a fresh frame is available (resizing to `640×360` RGB24 + `u16` mm depth).
+    /// Polls for the latest color, depth, and multi-person body skeleton frames.
+    /// Returns `Some(KinectFrame)` whenever fresh data arrives (`640×360` RGB24 + `u16` mm depth + up to 6 bodies).
     pub fn try_acquire_frame(&mut self) -> Option<KinectFrame> {
         let mut updated = false;
 
@@ -374,6 +485,106 @@ impl KinectV2Session {
             }
         }
 
+        // 3. Try acquiring the latest multi-person body skeleton frame (up to 6 people).
+        if !self.body_reader.is_null() {
+            let mut body_frame: *mut ComObject<IBodyFrameVtbl> = ptr::null_mut();
+            let bhr = unsafe {
+                ((*(*self.body_reader).vtbl).acquire_latest_frame)(
+                    self.body_reader as *mut c_void,
+                    &mut body_frame,
+                )
+            };
+            if succeeded(bhr) && !body_frame.is_null() {
+                let mut body_ptrs: [*mut ComObject<IBodyVtbl>; MAX_BODIES] =
+                    [ptr::null_mut(); MAX_BODIES];
+                let ghr = unsafe {
+                    ((*(*body_frame).vtbl).get_and_refresh_body_data)(
+                        body_frame as *mut c_void,
+                        MAX_BODIES as u32,
+                        body_ptrs.as_mut_ptr(),
+                    )
+                };
+                if succeeded(ghr) {
+                    let mut skeletons = Vec::new();
+                    let sx = OUT_WIDTH as f32 / COLOR_WIDTH as f32;
+                    let sy = OUT_HEIGHT as f32 / COLOR_HEIGHT as f32;
+
+                    for (idx, &body) in body_ptrs.iter().enumerate() {
+                        if body.is_null() {
+                            continue;
+                        }
+                        let mut is_tracked: Boolean = 0;
+                        let thr = unsafe {
+                            ((*(*body).vtbl).get_is_tracked)(body as *mut c_void, &mut is_tracked)
+                        };
+                        if succeeded(thr) && is_tracked != 0 {
+                            let mut tracking_id: u64 = 0;
+                            let _ = unsafe {
+                                ((*(*body).vtbl).get_tracking_id)(
+                                    body as *mut c_void,
+                                    &mut tracking_id,
+                                )
+                            };
+                            let mut native_joints = [NativeJoint::default(); BODY_JOINT_COUNT];
+                            let jhr = unsafe {
+                                ((*(*body).vtbl).get_joints)(
+                                    body as *mut c_void,
+                                    BODY_JOINT_COUNT as u32,
+                                    native_joints.as_mut_ptr(),
+                                )
+                            };
+                            if succeeded(jhr) {
+                                let joints = native_joints
+                                    .iter()
+                                    .filter_map(|nj| {
+                                        let state = match nj.tracking_state {
+                                            2 => TrackingState::Tracked,
+                                            1 => TrackingState::Inferred,
+                                            _ => TrackingState::NotTracked,
+                                        };
+                                        if state == TrackingState::NotTracked
+                                            || nj.position.z <= 0.05
+                                        {
+                                            return None;
+                                        }
+                                        // Pinhole projection from Kinect camera space (meters) to color image pixels.
+                                        let cx = (COLOR_FX * (nj.position.x / nj.position.z)
+                                            + COLOR_CX)
+                                            * sx;
+                                        let cy = (COLOR_CY
+                                            - COLOR_FY * (nj.position.y / nj.position.z))
+                                            * sy;
+                                        Some(Joint2D {
+                                            joint_type: nj.joint_type.clamp(0, 24) as u8,
+                                            x: cx,
+                                            y: cy,
+                                            z_m: nj.position.z,
+                                            state,
+                                        })
+                                    })
+                                    .collect();
+                                skeletons.push(BodySkeleton {
+                                    tracking_id,
+                                    color_index: idx,
+                                    joints,
+                                });
+                            }
+                        }
+                        unsafe { release_com(body) };
+                    }
+                    self.last_bodies = skeletons;
+                    updated = true;
+                } else {
+                    for &body in &body_ptrs {
+                        if !body.is_null() {
+                            unsafe { release_com(body) };
+                        }
+                    }
+                }
+                unsafe { release_com(body_frame) };
+            }
+        }
+
         if !updated || !self.has_color {
             return None;
         }
@@ -384,6 +595,7 @@ impl KinectV2Session {
             height: OUT_HEIGHT,
             rgb: self.last_rgb.clone(),
             depth_mm: self.last_depth.clone(),
+            bodies: self.last_bodies.clone(),
             timestamp: Utc::now(),
             frame_id: self.frame_id,
             is_mock: false,
@@ -394,6 +606,7 @@ impl KinectV2Session {
 impl Drop for KinectV2Session {
     fn drop(&mut self) {
         unsafe {
+            release_com(self.body_reader);
             release_com(self.color_reader);
             release_com(self.depth_reader);
             if !self.sensor.is_null() {

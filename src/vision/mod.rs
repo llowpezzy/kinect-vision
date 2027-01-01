@@ -123,7 +123,18 @@ impl VisionEngine {
                 let _ = self.run_scrfd_probe(input);
             }
         }
-        let face_boxes = detect_faces_heuristic(frame);
+        let face_boxes: Vec<(f32, f32, f32, f32, f32)> = if !frame.bodies.is_empty() {
+            frame
+                .bodies
+                .iter()
+                .filter_map(|body| {
+                    body.head_box(frame.width, frame.height)
+                        .map(|(x, y, w, h)| (x, y, w, h, 0.96))
+                })
+                .collect()
+        } else {
+            detect_faces_heuristic(frame)
+        };
 
         // 3. Embedding extraction + cosine matching + 3D depth-based liveness check.
         for (x, y, w, h, conf) in face_boxes {
